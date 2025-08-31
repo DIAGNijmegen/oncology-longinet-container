@@ -1,0 +1,8 @@
+numpy #<2.0.0
+PyYAML
+SimpleITK
+python-box
+torch
+torchio
+monai
+python-box

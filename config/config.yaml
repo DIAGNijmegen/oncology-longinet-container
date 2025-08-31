@@ -1,0 +1,15 @@
+#Model and data paths
+# paths:
+#   model_folder: "/opt/ml/model/inference_model.pt"
+
+# #Grand Challenge input/output paths
+# grand_challenge:
+#   input_path: /input
+#   output_path: /output/images/
+
+paths:
+  model_folder: "/data/longinet/LongiNet_dual_encoder_no_LL_determ/LongiNet-Training/checkpoints/inference_model.pt"
+
+grand_challenge:
+  input_path: /home/nielsrocholl/projects/git_projects/oncology-longinet-gc-container/test/input
+  output_path: /home/nielsrocholl/projects/git_projects/oncology-longinet-gc-container/test/output/images/
