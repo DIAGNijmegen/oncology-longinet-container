@@ -154,7 +154,7 @@ def parse_clickpoints_json(json_path: str) -> List[Dict[str, Any]]:
             
             clickpoints.append({
                 'name': point_data['name'],
-                'point': point_data['point']  # [x, y, z] in world coordinates
+                'point': point_data['point']  # [x, y, z] in voxel coordinates
             })
         
         return clickpoints
@@ -462,6 +462,20 @@ def save_medical_volume(sitk_image: sitk.Image,
         raise RuntimeError(f"Failed to save medical volume to {output_path}: {e}")
 
 
+def tensor_to_sitk_image(tensor: torch.Tensor, spatial_transform: SpatialTransform) -> sitk.Image:
+    """
+    Convert PyTorch tensor (z,y,x or 1,z,y,x) to SimpleITK image with spatial metadata.
+    """
+    array = tensor.detach().cpu().numpy()
+    if array.ndim == 4 and array.shape[0] == 1:
+        array = array[0]
+    image = sitk.GetImageFromArray(array)
+    image.SetSpacing(tuple(spatial_transform.spacing))
+    image.SetOrigin(tuple(spatial_transform.origin))
+    image.SetDirection(spatial_transform.direction.flatten())
+    return image
+
+
 def extract_voi_with_padding(volume_array: np.ndarray,
                            center_voxel: Tuple[int, int, int],
                            voi_size: Tuple[int, int, int],
@@ -587,16 +601,23 @@ def extract_voi_around_voxel_point(volume_array: np.ndarray,
     voi_array, actual_bounds = extract_voi_with_padding(
         volume_array, center_voxel, voi_size, padding_value
     )
-    
+
+    # Compute VOI origin in world coordinates based on crop start index
+    z_slice, y_slice, x_slice = actual_bounds
+    x0, y0, z0 = x_slice.start, y_slice.start, z_slice.start
+
+    # Use SimpleITK's built-in transform for a foolproof origin calculation
+    voi_origin = sitk_image.TransformIndexToPhysicalPoint((int(x0), int(y0), int(z0)))
+
     # Create spatial transform for reconstruction
     spatial_transform = SpatialTransform(
         original_shape=image_shape,
         voi_bounds=actual_bounds,
         spacing=sitk_image.GetSpacing(),
-        origin=sitk_image.GetOrigin(),
+        origin=voi_origin,
         direction=np.array(sitk_image.GetDirection()).reshape(3, 3)
     )
-    
+
     return voi_array, spatial_transform
 
 
@@ -645,16 +666,23 @@ def extract_voi_around_clickpoint(volume_array: np.ndarray,
     voi_array, actual_bounds = extract_voi_with_padding(
         volume_array, center_voxel, voi_size, padding_value
     )
-    
+
+    # Compute VOI origin in world coordinates based on crop start index
+    z_slice, y_slice, x_slice = actual_bounds
+    x0, y0, z0 = x_slice.start, y_slice.start, z_slice.start
+
+    # Use SimpleITK's built-in transform for a foolproof origin calculation
+    voi_origin = sitk_image.TransformIndexToPhysicalPoint((int(x0), int(y0), int(z0)))
+
     # Create spatial transform for reconstruction
     spatial_transform = SpatialTransform(
         original_shape=image_shape,
         voi_bounds=actual_bounds,
         spacing=sitk_image.GetSpacing(),
-        origin=sitk_image.GetOrigin(),
+        origin=voi_origin,
         direction=np.array(sitk_image.GetDirection()).reshape(3, 3)
     )
-    
+
     return voi_array, spatial_transform
 
 
@@ -990,89 +1018,82 @@ class VolumeProcessor:
                                sitk_image: sitk.Image,
                                point: List[float]) -> Tuple[np.ndarray, SpatialTransform]:
         """
-        Extract VOI from a point, handling both world coordinates and voxel coordinates.
+        Extract VOI from a point assuming voxel coordinates [x, y, z].
         
         Args:
             volume_array: Volume as NumPy array with (z, y, x) ordering
             sitk_image: SimpleITK image with spatial metadata
-            point: Point coordinates as [x, y, z] (format auto-detected)
+            point: Point coordinates as [x, y, z] voxel indices
             
         Returns:
             Tuple of (VOI array, spatial transform)
-            
-        Note:
-            This method auto-detects whether the point is in world coordinates
-            (typically large values) or voxel coordinates (typically small values)
-            and calls the appropriate extraction function.
         """
-        # Auto-detect coordinate type based on magnitude
-        # World coordinates are typically much larger than voxel coordinates
-        max_coord = max(abs(coord) for coord in point)
-        
-        # If any coordinate is > 1000, assume world coordinates
-        # Otherwise assume voxel coordinates (MAST format)
-        if max_coord > 1000:
-            return extract_voi_around_clickpoint(
-                volume_array, sitk_image, point, self.voi_size
-            )
-        else:
-            return extract_voi_around_voxel_point(
-                volume_array, sitk_image, point, self.voi_size
-            )
+        return extract_voi_around_voxel_point(
+            volume_array, sitk_image, point, self.voi_size
+        )
     
     def reconstruct_predictions(self, voi_predictions: List[Tuple[torch.Tensor, SpatialTransform]], 
                                reference_volume_path: str,
                                output_path: Optional[str] = None) -> sitk.Image:
         """
-        Reconstruct VOI predictions into complete volume space with perfect spatial alignment.
-        
-        Args:
-            voi_predictions: List of (prediction_tensor, spatial_transform) tuples
-            reference_volume_path: Path to reference volume for spatial characteristics
-            output_path: Optional path to save reconstructed volume
-            
-        Returns:
-            SimpleITK image with reconstructed predictions in original volume space
-            
-        Raises:
-            FileNotFoundError: If reference volume doesn't exist
-            ValueError: If spatial transforms are inconsistent
-            RuntimeError: If reconstruction fails
-            
-        Note:
-            This method ensures perfect spatial alignment by using the exact spatial
-            characteristics from the reference volume and applying inverse transformations
-            to map VOI predictions back to their original locations.
+        Robust reconstruction using SimpleITK Resample in physical space.
         """
         if not voi_predictions:
             raise ValueError("No VOI predictions provided for reconstruction")
-        
-        # Load reference volume for spatial characteristics
+
+        # Load reference volume
         print(f"Loading reference volume for reconstruction: {reference_volume_path}")
-        reference_sitk, reference_array = load_medical_volume(reference_volume_path)
+        reference_sitk, _ = load_medical_volume(reference_volume_path)
+
+        # Initialize an empty label image in reference geometry
+        accum = sitk.Image(reference_sitk.GetSize(), sitk.sitkUInt8)
+        accum.CopyInformation(reference_sitk)
+
+        # Prepare a resampler
+        resampler = sitk.ResampleImageFilter()
+        resampler.SetReferenceImage(reference_sitk)
+        resampler.SetTransform(sitk.Transform())
+        resampler.SetInterpolator(sitk.sitkNearestNeighbor)
+        resampler.SetDefaultPixelValue(0)
         
-        # Initialize output volume with identical spatial characteristics
-        output_volume = self._initialize_output_volume(reference_sitk)
-        
-        # Merge each VOI prediction into the output volume
         for i, (prediction_tensor, spatial_transform) in enumerate(voi_predictions):
             try:
                 print(f"Merging VOI prediction {i+1}/{len(voi_predictions)}")
-                self._merge_voi_prediction(output_volume, prediction_tensor, spatial_transform)
-                
+                # Convert tensor to numpy
+                pred_np = prediction_tensor.detach().cpu().numpy() if isinstance(prediction_tensor, torch.Tensor) else prediction_tensor
+                # Ensure (z,y,x) ordering matching self.voi_size
+                if pred_np.shape != self.voi_size:
+                    perms = [
+                        (2, 0, 1),
+                        (2, 1, 0),
+                        (0, 1, 2),
+                        (1, 2, 0),
+                        (1, 0, 2),
+                        (0, 2, 1),
+                    ]
+                    for p in perms:
+                        if tuple(pred_np.transpose(p).shape) == self.voi_size:
+                            pred_np = pred_np.transpose(p)
+                            break
+                # Binarize to uint8
+                pred_np = (pred_np > 0).astype(np.uint8)
+                # Create a VOI-space image with correct metadata
+                pred_sitk = sitk.GetImageFromArray(pred_np)
+                pred_sitk.SetSpacing(tuple(spatial_transform.spacing))
+                pred_sitk.SetOrigin(tuple(spatial_transform.origin))
+                pred_sitk.SetDirection(spatial_transform.direction.flatten())
+                # Resample into reference geometry and accumulate
+                pred_ref = resampler.Execute(pred_sitk)
+                accum = sitk.Maximum(accum, pred_ref)
             except Exception as e:
                 print(f"Warning: Failed to merge VOI prediction {i+1}: {e}")
                 continue
-        
-        # Convert output volume to SimpleITK image with preserved metadata
-        output_sitk = numpy_to_sitk_image(output_volume, reference_sitk)
-        
-        # Save if output path is provided
+
         if output_path:
             print(f"Saving reconstructed volume to: {output_path}")
-            save_medical_volume(output_sitk, output_path, compress=True)
-        
-        return output_sitk
+            save_medical_volume(accum, output_path, compress=True)
+
+        return accum
     
     def _load_clickpoints(self, points_path: str) -> List[Dict[str, Any]]:
         """
@@ -1134,11 +1155,29 @@ class VolumeProcessor:
             prediction_array = prediction_tensor.detach().cpu().numpy()
         else:
             prediction_array = prediction_tensor
-        
-        # Validate prediction dimensions
+
+        # Ensure prediction array has (z, y, x) ordering matching self.voi_size
         if prediction_array.shape != self.voi_size:
-            raise ValueError(f"Prediction shape {prediction_array.shape} doesn't match "
-                           f"expected VOI size {self.voi_size}")
+            # Try common permutations to match target shape
+            # Prefer mapping for common (y, x, z) -> (z, y, x)
+            perms = [
+                (2, 0, 1),  # (y,x,z)/(H,W,D) -> (z,y,x)
+                (2, 1, 0),
+                (0, 1, 2),  # already z,y,x
+                (1, 2, 0),
+                (1, 0, 2),
+                (0, 2, 1),
+            ]
+            reordered = None
+            for p in perms:
+                if tuple(prediction_array.transpose(p).shape) == self.voi_size:
+                    reordered = prediction_array.transpose(p)
+                    break
+            if reordered is None:
+                raise ValueError(
+                    f"Prediction shape {prediction_array.shape} doesn't match expected VOI size {self.voi_size}"
+                )
+            prediction_array = reordered
         
         # Validate output volume dimensions match spatial transform
         if output_volume.shape != spatial_transform.original_shape:
@@ -1206,7 +1245,7 @@ class VolumeProcessor:
                                                     :extracted_x_size]
         
         # Place the prediction back into the output volume at the original location
-        # Use maximum operation to handle overlapping predictions
+        # Use maximum operation to handle overlapping predictions (lesions can merge)
         current_region = output_volume[z_slice, y_slice, x_slice]
         output_volume[z_slice, y_slice, x_slice] = np.maximum(current_region, relevant_prediction)
     
@@ -1259,14 +1298,12 @@ class VolumeProcessor:
                 
                 for clickpoint in fu_clickpoints:
                     lesion_id = int(clickpoint['name'])
-                    world_point = clickpoint['point']
-                    
-                    # Convert world coordinates to voxel indices (x, y, z format for SimpleITK)
+                    # Points are voxel coordinates [x, y, z]
                     try:
-                        voxel_idx = reference_sitk.TransformPhysicalPointToContinuousIndex(world_point)
-                        clickpoints_index_xyz[lesion_id] = voxel_idx
+                        vx = tuple(int(round(v)) for v in clickpoint['point'])
+                        clickpoints_index_xyz[lesion_id] = vx
                     except Exception:
-                        print(f"Warning: Could not convert clickpoint {lesion_id} to voxel coordinates")
+                        print(f"Warning: Invalid voxel clickpoint for lesion {lesion_id}")
                         continue
                 
                 # Assign lesion IDs to connected components

@@ -199,3 +199,4 @@ test/output/
 evaluation_test/
 test/
 .kiro/
+/debug

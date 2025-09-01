@@ -77,17 +77,10 @@ Process a case using direct coordinate lists instead of JSON files.
 > **⚠️ Important Coordinate Order Note:**
 > - **NumPy arrays:** Use (z, y, x) indexing order (depth, rows, columns)
 > - **SimpleITK:** Uses (x, y, z) coordinate order (columns, rows, depth)
-> - **Clickpoints:** Should be provided in world coordinates (x, y, z) format
+> - **Clickpoints:** Should be provided in voxel coordinates (x, y, z) format
 > - The API handles coordinate transformations internally
 
-### Clickpoints JSON Format
-```json
-{
-  "1": {"world": [x1, y1, z1]},
-  "2": {"world": [x2, y2, z2]},
-  "3": {"world": [x3, y3, z3]}
-}
-```
+
 
 ### Lesion Masks
 - **Format:** Binary NIfTI files (.nii.gz)

@@ -210,7 +210,7 @@ class InferenceAPI:
             if case.created_fallback_clickpoints:
                 logging.info(f"Using follow-up clickpoints as baseline fallback for {case.scan_type}")
             
-            # Call the wrapper API with comprehensive error handling
+            # Call the wrapper API with comprehensive error handling and debug VOI saving
             try:
                 logging.info(f"Calling LongitudinalInferenceWrapper.predict_case() for {case.scan_type}")
                 result = self.wrapper.predict_case(
@@ -219,7 +219,9 @@ class InferenceAPI:
                     bl_points_path=temp_files.bl_clickpoints_path,
                     fu_image_path=str(case.fu_image_path),
                     fu_points_path=temp_files.fu_clickpoints_path,
-                    output_path=str(final_output_file)
+                    output_path=str(final_output_file),
+                    debug_save_vois=True,  # Enable debug VOI saving
+                    debug_output_dir="/tmp/debug"  # Save to debug directory
                 )
                 logging.info(f"LongitudinalInferenceWrapper.predict_case() completed successfully for {case.scan_type}")
                 

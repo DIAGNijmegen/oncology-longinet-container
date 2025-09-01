@@ -25,8 +25,8 @@ from typing import Dict, List, Tuple, Any, Optional
 import torch
 import numpy as np
 
-from .voi_processor import VolumeProcessor, VOISample
-from .isolated_inference_simple import LongitudinalPredictor
+from .voi_processor import VolumeProcessor, VOISample, tensor_to_sitk_image
+from .isolated_inference_simple import LongitudinalPredictor, predict_longitudinal
 
 
 class LongitudinalInferenceWrapper:
@@ -135,7 +135,7 @@ class LongitudinalInferenceWrapper:
             
             print(f"Generated {len(voi_samples)} VOI samples")
             
-            # TEMPORARY DEBUG: Save VOIs if requested
+            # TEMPORARY DEBUG: Save VOIs if requested (needed for disk reload path)
             if debug_save_vois and debug_output_dir:
                 self._save_debug_vois(voi_samples, debug_output_dir, "wrapper")
             
@@ -147,24 +147,58 @@ class LongitudinalInferenceWrapper:
             for i, sample in enumerate(voi_samples):
                 print(f"  Processing lesion {i+1}/{len(voi_samples)} (ID: {sample.lesion_id})")
                 
-                # Run inference
-                result = self.predictor.predict(
-                    baseline_image=sample.baseline_image,
-                    baseline_mask=sample.baseline_mask,
-                    followup_image=sample.followup_image,
-                    followup_mask=sample.followup_mask
-                )
+                # Prefer robust disk-reload inference when debug saving is enabled
+                if debug_save_vois and debug_output_dir:
+                    lesion_dir = os.path.join(debug_output_dir, "wrapper", f"lesion_{sample.lesion_id}")
+                    result = self._predict_from_disk_lesion(lesion_dir)
+                else:
+                    # Convert in-memory VOIs to TorchIO tensors to ensure canonical orientation
+                    bl_img_t, bl_mask_t, fu_img_t, fu_mask_t = self._to_torchio_tensors(sample)
+                    # Run inference via the same function used in the isolated path
+                    result = predict_longitudinal(
+                        self.model_path,
+                        baseline_image=bl_img_t,
+                        baseline_mask=bl_mask_t,
+                        followup_image=fu_img_t,
+                        followup_mask=fu_mask_t,
+                    )
                 
                 # Ensure prediction has correct shape (remove batch dimension if present)
                 prediction = result['prediction']
                 if prediction.ndim == 4 and prediction.shape[0] == 1:
                     prediction = prediction.squeeze(0)  # Remove batch dimension
-                
+
+                # --- FIX: Apply orientation correction based on visual inspection ---
+                # The model output tensor needs a horizontal flip and a 90-degree CCW rotation
+                # in the axial (y,x) plane to match the NIfTI RAI orientation.
+                pred_np = prediction.cpu().numpy()
+                # 1. Horizontal flip across the x-axis (axis 2 in z,y,x)
+                pred_np = np.flip(pred_np, axis=2).copy() # Use .copy() to avoid negative stride issues
+                # 2. Rotate 90 degrees counter-clockwise in the y,x plane (axes 1 and 2)
+                pred_np = np.rot90(pred_np, k=1, axes=(1, 2)).copy()
+                prediction = torch.from_numpy(pred_np).to(prediction.device)
+                # --- END FIX ---
+
                 predictions.append(prediction)
                 
                 # TEMPORARY DEBUG: Save prediction if requested
                 if debug_save_vois and debug_output_dir:
-                    self._save_debug_prediction(prediction, sample.lesion_id, debug_output_dir, "wrapper")
+                    self._save_debug_prediction(
+                        prediction,
+                        sample.lesion_id,
+                        sample.spatial_transform,
+                        debug_output_dir,
+                        "wrapper",
+                    )
+                    # Additional A/B debug: reload VOIs from disk and re-run prediction
+                    try:
+                        self._ab_debug_rerun_from_disk(
+                            lesion_id=sample.lesion_id,
+                            debug_output_dir=debug_output_dir,
+                            fu_mask_available=sample.followup_mask is not None,
+                        )
+                    except Exception as dbg_e:
+                        print(f"Warning: A/B debug rerun failed for lesion {sample.lesion_id}: {dbg_e}")
                 
                 # Collect Dice scores if available
                 if 'dice_score' in result:
@@ -241,66 +275,191 @@ class LongitudinalInferenceWrapper:
             
             # Save baseline image
             self._save_tensor_as_nifti(
-                sample.baseline_image, 
-                os.path.join(lesion_dir, "BL_image.nii.gz")
+                sample.baseline_image,
+                os.path.join(lesion_dir, "BL_image.nii.gz"),
+                sample.spatial_transform,
+                is_mask=False,
             )
             
             # Save follow-up image
             self._save_tensor_as_nifti(
-                sample.followup_image, 
-                os.path.join(lesion_dir, "FU_image.nii.gz")
+                sample.followup_image,
+                os.path.join(lesion_dir, "FU_image.nii.gz"),
+                sample.spatial_transform,
+                is_mask=False,
             )
             
             # Save baseline mask if available
             if sample.baseline_mask is not None:
                 self._save_tensor_as_nifti(
-                    sample.baseline_mask, 
-                    os.path.join(lesion_dir, "BL_mask.nii.gz")
+                    sample.baseline_mask,
+                    os.path.join(lesion_dir, "BL_mask.nii.gz"),
+                    sample.spatial_transform,
+                    is_mask=True,
                 )
             
             # Save follow-up mask if available
             if sample.followup_mask is not None:
                 self._save_tensor_as_nifti(
-                    sample.followup_mask, 
-                    os.path.join(lesion_dir, "FU_mask.nii.gz")
+                    sample.followup_mask,
+                    os.path.join(lesion_dir, "FU_mask.nii.gz"),
+                    sample.spatial_transform,
+                    is_mask=True,
                 )
     
-    def _save_debug_prediction(self, prediction: torch.Tensor, lesion_id: int, debug_output_dir: str, method_name: str):
+    def _save_debug_prediction(self, prediction: torch.Tensor, lesion_id: int, spatial_transform, debug_output_dir: str, method_name: str):
         """TEMPORARY DEBUG: Save prediction for visual inspection."""
         method_dir = os.path.join(debug_output_dir, method_name)
         lesion_dir = os.path.join(method_dir, f"lesion_{lesion_id}")
         os.makedirs(lesion_dir, exist_ok=True)
         
         self._save_tensor_as_nifti(
-            prediction, 
-            os.path.join(lesion_dir, "FU_prediction.nii.gz")
+            prediction,
+            os.path.join(lesion_dir, "FU_prediction.nii.gz"),
+            spatial_transform,
+            is_mask=True,
         )
-    
-    def _save_tensor_as_nifti(self, tensor: torch.Tensor, output_path: str):
-        """TEMPORARY DEBUG: Save tensor as NIfTI file."""
+
+    def _to_torchio_tensors(self, sample: VOISample):
+        """Construct TorchIO images in-memory to normalize tensor orientation/dtype."""
+        import torchio as tio
+        import numpy as np
+        # Build 4x4 affine from spacing/origin/direction
+        spacing = np.array(sample.spatial_transform.spacing, dtype=float)
+        origin = np.array(sample.spatial_transform.origin, dtype=float)
+        direction = np.array(sample.spatial_transform.direction, dtype=float).reshape(3, 3)
+        M = direction @ np.diag(spacing)
+        affine = np.eye(4, dtype=float)
+        affine[:3, :3] = M
+        affine[:3, 3] = origin
+
+        def to_scalar(t):
+            # Ensure shape [1, D, H, W]
+            if t.dim() == 3:
+                t4 = t.unsqueeze(0)
+            elif t.dim() == 4:
+                t4 = t
+            else:
+                raise ValueError(f"Unexpected tensor dims: {t.dim()}")
+            return tio.ScalarImage(tensor=t4, affine=affine).tensor
+
+        def to_label(t):
+            if t is None:
+                return None
+            if t.dim() == 3:
+                t4 = t.unsqueeze(0)
+            elif t.dim() == 4:
+                t4 = t
+            else:
+                raise ValueError(f"Unexpected mask dims: {t.dim()}")
+            return tio.LabelMap(tensor=t4, affine=affine).tensor
+
+        bl_img_t = to_scalar(sample.baseline_image.float())
+        bl_mask_t = to_label(sample.baseline_mask.float())
+        fu_img_t = to_scalar(sample.followup_image.float())
+        fu_mask_t = to_label(sample.followup_mask.float() if sample.followup_mask is not None else None)
+
+        return bl_img_t, bl_mask_t, fu_img_t, fu_mask_t
+
+    def _ab_debug_rerun_from_disk(self, lesion_id: int, debug_output_dir: str, fu_mask_available: bool) -> None:
+        import torchio as tio
+        from .isolated_inference_simple import predict_longitudinal
+        method_dir = os.path.join(debug_output_dir, "wrapper")
+        lesion_dir = os.path.join(method_dir, f"lesion_{lesion_id}")
+        bl_img_path = os.path.join(lesion_dir, "BL_image.nii.gz")
+        bl_mask_path = os.path.join(lesion_dir, "BL_mask.nii.gz")
+        fu_img_path = os.path.join(lesion_dir, "FU_image.nii.gz")
+        fu_mask_path = os.path.join(lesion_dir, "FU_mask.nii.gz") if fu_mask_available else None
+
+        bl_img = tio.ScalarImage(bl_img_path).tensor
+        bl_mask = tio.LabelMap(bl_mask_path).tensor
+        fu_img_obj = tio.ScalarImage(fu_img_path)
+        fu_img = fu_img_obj.tensor
+        fu_mask = tio.LabelMap(fu_mask_path).tensor if fu_mask_path and os.path.exists(fu_mask_path) else None
+
+        # Basic stats
+        def stats(t):
+            t = t.float()
+            return float(t.min()), float(t.max()), float(t.mean())
+
+        print(f"    [A/B] BL img stats (disk): min/max/mean = {stats(bl_img)}")
+        print(f"    [A/B] FU img stats (disk): min/max/mean = {stats(fu_img)}")
+
+        ab_result = predict_longitudinal(
+            self.model_path,
+            baseline_image=bl_img,
+            baseline_mask=bl_mask,
+            followup_image=fu_img,
+            followup_mask=fu_mask,
+        )
+
+        # Save using SimpleITK with the VOI's own spatial metadata to guarantee alignment
         import SimpleITK as sitk
         import numpy as np
-        
-        # Convert tensor to numpy array
-        if tensor.dim() == 4:  # (1, z, y, x)
-            array = tensor.squeeze(0).cpu().numpy()
-        else:  # (z, y, x)
-            array = tensor.cpu().numpy()
-        
-        # Ensure proper data type for medical imaging
-        # For predictions (binary masks), use uint8 (0-255)
-        # For images, use float32
-        if 'prediction' in output_path or 'mask' in output_path:
-            # Binary mask - convert to uint8
-            array = (array > 0.5).astype(np.uint8)
+        out_path = os.path.join(lesion_dir, "FU_prediction_disk.nii.gz")
+        # Load the VOI FU image we saved earlier to copy its metadata
+        fu_img_sitk = sitk.ReadImage(os.path.join(lesion_dir, "FU_image.nii.gz"))
+        pred_np = ab_result["prediction"].detach().cpu().numpy()
+        if pred_np.ndim == 4 and pred_np.shape[0] == 1:
+            pred_np = pred_np[0]
+        # Ensure z,y,x ordering; match VOI FU image array shape
+        fu_np = sitk.GetArrayFromImage(fu_img_sitk)
+        if pred_np.shape != fu_np.shape:
+            # Try common transpose from (H,W,D) -> (D,H,W)
+            if pred_np.shape[::-1] == fu_np.shape:
+                pred_np = np.transpose(pred_np, (2, 0, 1))
+        # Binarize and cast to UInt8 for mask
+        pred_np = (pred_np > 0).astype(np.uint8)
+        pred_sitk = sitk.GetImageFromArray(pred_np)
+        pred_sitk.SetSpacing(fu_img_sitk.GetSpacing())
+        pred_sitk.SetOrigin(fu_img_sitk.GetOrigin())
+        pred_sitk.SetDirection(fu_img_sitk.GetDirection())
+        sitk.WriteImage(pred_sitk, out_path)
+        dice = ab_result.get("dice_score")
+        if dice is not None:
+            print(f"    [A/B] Dice (disk rerun): {dice:.4f}")
+
+    def _predict_from_disk_lesion(self, lesion_dir: str) -> Dict[str, Any]:
+        import torchio as tio
+        bl_img = tio.ScalarImage(os.path.join(lesion_dir, "BL_image.nii.gz")).tensor
+        bl_mask = tio.LabelMap(os.path.join(lesion_dir, "BL_mask.nii.gz")).tensor
+        fu_img = tio.ScalarImage(os.path.join(lesion_dir, "FU_image.nii.gz")).tensor
+        fu_mask_path = os.path.join(lesion_dir, "FU_mask.nii.gz")
+        fu_mask = tio.LabelMap(fu_mask_path).tensor if os.path.exists(fu_mask_path) else None
+        return predict_longitudinal(
+            self.model_path,
+            baseline_image=bl_img,
+            baseline_mask=bl_mask,
+            followup_image=fu_img,
+            followup_mask=fu_mask,
+        )
+    
+    def _save_tensor_as_nifti(self, tensor: torch.Tensor, output_path: str, spatial_transform, is_mask: bool):
+        """TEMPORARY DEBUG: Save tensor as NIfTI with spatial metadata and appropriate dtype."""
+        import SimpleITK as sitk
+        import numpy as np
+
+        if spatial_transform is not None:
+            sitk_image = tensor_to_sitk_image(tensor, spatial_transform)
         else:
-            # Image data - ensure float32
-            array = array.astype(np.float32)
-        
-        # Create SimpleITK image
-        sitk_image = sitk.GetImageFromArray(array)
-        
-        # Save image
+            # Fallback: raw save without spatial metadata
+            array = tensor.squeeze(0).cpu().numpy() if tensor.dim() == 4 else tensor.cpu().numpy()
+            sitk_image = sitk.GetImageFromArray(array)
+
+        if is_mask:
+            # Binarize then cast to UInt8 for visualization
+            arr = sitk.GetArrayFromImage(sitk_image)
+            arr = (arr > 0.5).astype(np.uint8)
+            sitk_image = sitk.GetImageFromArray(arr)
+            if spatial_transform is not None:
+                sitk_image.SetSpacing(tuple(spatial_transform.spacing))
+                sitk_image.SetOrigin(tuple(spatial_transform.origin))
+                sitk_image.SetDirection(spatial_transform.direction.flatten())
+            sitk_image = sitk.Cast(sitk_image, sitk.sitkUInt8)
+        else:
+            # Ensure float32 for images
+            sitk_image = sitk.Cast(sitk_image, sitk.sitkFloat32)
+
         sitk.WriteImage(sitk_image, output_path)
     
     def predict_case_with_coordinates(self,
@@ -427,21 +586,7 @@ class LongitudinalInferenceWrapper:
         
         print(f"🔧 Debug: Full volume prediction saved to {debug_volume_path}")
     
-    def _save_tensor_as_nifti(self, tensor: torch.Tensor, output_path: str):
-        """TEMPORARY DEBUG: Save tensor as NIfTI file."""
-        import SimpleITK as sitk
-        
-        # Convert tensor to numpy array
-        if tensor.dim() == 4:  # (1, z, y, x)
-            array = tensor.squeeze(0).cpu().numpy()
-        else:  # (z, y, x)
-            array = tensor.cpu().numpy()
-        
-        # Create SimpleITK image
-        sitk_image = sitk.GetImageFromArray(array)
-        
-        # Save image
-        sitk.WriteImage(sitk_image, output_path)
+    # Removed old two-arg version to avoid signature conflicts
 
     def _validate_input_files(self, bl_image_path: str, bl_mask_path: str, bl_points_path: str,
                               fu_image_path: str, fu_points_path: str, fu_mask_path: Optional[str]) -> None:

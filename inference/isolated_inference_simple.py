@@ -295,7 +295,7 @@ def predict_longitudinal(
     
     # Apply sigmoid and threshold to get binary prediction
     prediction_probs = torch.sigmoid(prediction_logits)
-    prediction_mask = (prediction_probs > 0.5).to(torch.int64)  # Very low threshold to test
+    prediction_mask = (prediction_probs > 0.5).to(torch.int64)
     
     # Ensure prediction has correct shape [1, D, H, W]
     if prediction_mask.ndim == 5:  # [1, 1, D, H, W]
@@ -425,7 +425,7 @@ class LongitudinalPredictor:
         
         # Apply sigmoid and threshold to get binary prediction
         prediction_probs = torch.sigmoid(prediction_logits)
-        prediction_mask = (prediction_probs > 0.1).to(torch.int64)  # Very low threshold to test
+        prediction_mask = (prediction_probs > 0.5).to(torch.int64)
         
         # Ensure prediction has correct shape [1, D, H, W]
         if prediction_mask.ndim == 5:  # [1, 1, D, H, W]
